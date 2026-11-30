@@ -26,3 +26,54 @@ jobs:
           if [[ "$tree" == "$current" ]]; then echo "Already tracking $tag"; exit 0; fi
           next=$(gh api "$api/commits" -f message="Deploy upstream Worker $tag" -f tree="$tree" -f "parents[]=$parent" --jq .sha)
           gh api -X PATCH "$api/refs/heads/cloudflare-hub" -f sha="$next" --silent
+      - name: Resolve release to deploy
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/cloudflare-hub" --jq .object.sha)
+          deployed=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/cloudflare-hub-deployed" --jq '.[] | select(.ref == "refs/heads/cloudflare-hub-deployed") | .object.sha')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "previous=$deployed" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.release.outputs.sha != steps.release.outputs.previous
+        with:
+          ref: ${{ steps.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.release.outputs.sha != steps.release.outputs.previous
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        if: steps.release.outputs.sha != steps.release.outputs.previous
+        run: npm ci --no-audit --no-fund
+      - name: Deploy and verify the live domain
+        if: steps.release.outputs.sha != steps.release.outputs.previous
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: '4356b1a94589909eda418c45a096e4f2'
+        run: |
+          set -euo pipefail
+          npx --no-install wrangler deploy --keep-vars --route 'token.xumu.eu.cc/*'
+          expected=$(jq -c '[.components.core[-1].buildId,.components["cloudflare-worker"][-1].buildId]' src/shared/hubBuildRegistry.json)
+          for attempt in {1..12}; do
+            actual=$(curl -fsS --max-time 12 https://token.xumu.eu.cc/api/health | jq -c 'select(.hubBuild.runtime=="cloudflare-worker") | [.hubBuild.coreBuildId,.hubBuild.runtimeBuildId]') || actual=""
+            if [[ "$actual" == "$expected" ]]; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+      - name: Record verified deployment
+        if: steps.release.outputs.sha != steps.release.outputs.previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.release.outputs.sha }}
+          PREVIOUS: ${{ steps.release.outputs.previous }}
+        run: |
+          set -euo pipefail
+          refs="repos/$GITHUB_REPOSITORY/git/refs"
+          if [[ -n "$PREVIOUS" ]]; then
+            gh api -X PATCH "$refs/heads/cloudflare-hub-deployed" -f sha="$SHA" --silent
+          else
+            gh api "$refs" -f ref=refs/heads/cloudflare-hub-deployed -f sha="$SHA" --silent
+          fi
