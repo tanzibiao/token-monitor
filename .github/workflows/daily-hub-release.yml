@@ -1,0 +1,28 @@
+name: Track stable Hub releases
+on:
+  schedule:
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: update-cloudflare-hub
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish stable Worker source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=Javis603/token-monitor
+          tag=$(gh api "repos/$upstream/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tree=$(gh api "repos/$upstream/git/trees/$tag" --jq '.tree[]|select(.type=="tree" and .path=="worker")|.sha')
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          api="repos/$GITHUB_REPOSITORY/git"
+          parent=$(gh api "$api/ref/heads/cloudflare-hub" --jq .object.sha)
+          current=$(gh api "$api/commits/$parent" --jq .tree.sha)
+          if [[ "$tree" == "$current" ]]; then echo "Already tracking $tag"; exit 0; fi
+          next=$(gh api "$api/commits" -f message="Deploy upstream Worker $tag" -f tree="$tree" -f "parents[]=$parent" --jq .sha)
+          gh api -X PATCH "$api/refs/heads/cloudflare-hub" -f sha="$next" --silent
